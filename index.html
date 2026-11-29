@@ -147,6 +147,29 @@ async function action(a,id){const p=programs.find(x=>x.id===id);if(!p)return;if(
 function safeJSON(value){return JSON.stringify(value).replace(/</g,'\\u003c').replace(/>/g,'\\u003e').replace(/&/g,'\\u0026').replace(/\u2028/g,'\\u2028').replace(/\u2029/g,'\\u2029')}
 function getHubId(){let id=window.__YART_HUB_ID__||localStorage.getItem('YART_HUB_ID');if(!id){id=uid();localStorage.setItem('YART_HUB_ID',id)}return id}
 const HUB_ID=getHubId();
+const EMBEDDED_SEED_KEY='YART_HUB_EMBEDDED_SEED_'+HUB_ID;
+async function mergeEmbeddedPrograms(existing){
+  const current=Array.isArray(existing)?existing:[];
+  const known=new Set(current.map(p=>p&&p.id).filter(Boolean));
+  let seeded=new Set();
+  try{
+    const saved=JSON.parse(localStorage.getItem(EMBEDDED_SEED_KEY)||'[]');
+    if(Array.isArray(saved))seeded=new Set(saved.filter(x=>typeof x==='string'));
+  }catch{}
+  const embedded=Array.isArray(window.__YART_EMBEDDED__)?window.__YART_EMBEDDED__:[];
+  for(const p of embedded){
+    if(!p||!p.id||typeof p.html!=='string')continue;
+    if(known.has(p.id)){seeded.add(p.id);continue}
+    if(seeded.has(p.id))continue;
+    try{
+      await putDB(p);
+      known.add(p.id);
+      seeded.add(p.id);
+    }catch(e){console.warn('YART embedded program seed warning',p.id,e)}
+  }
+  try{localStorage.setItem(EMBEDDED_SEED_KEY,JSON.stringify([...seeded]))}catch(e){console.warn('YART embedded seed manifest warning',e)}
+  return await allDB();
+}
 const BASELINE_KEY='YART_HUB_SYNC_BASELINE_'+HUB_ID;
 function getBaseline(){try{const v=JSON.parse(localStorage.getItem(BASELINE_KEY)||'{}');return v&&typeof v==='object'&&!Array.isArray(v)?v:{}}catch{return {}}}
 function setBaseline(v){localStorage.setItem(BASELINE_KEY,JSON.stringify(v||{}))}
@@ -429,7 +452,27 @@ async function exportHub(){
 
 async function exportBase(){
   try{
-    showProgress('EXPORT BASE','Preparing standalone HTML…',5,programs.length+' program(s) • internal program data excluded');
+    let exportPrograms=programs;
+    try{
+      if(!db)await openDB();
+      exportPrograms=await mergeEmbeddedPrograms(await allDB());
+      programs=exportPrograms;
+      render();
+    }catch(storageError){
+      console.warn('YART Export Base could not refresh IndexedDB; using loaded programs',storageError);
+      const merged=new Map((Array.isArray(programs)?programs:[]).filter(p=>p&&p.id&&typeof p.html==='string').map(p=>[p.id,p]));
+      let seeded=new Set();
+      try{
+        const saved=JSON.parse(localStorage.getItem(EMBEDDED_SEED_KEY)||'[]');
+        if(Array.isArray(saved))seeded=new Set(saved.filter(x=>typeof x==='string'));
+      }catch{}
+      const embedded=Array.isArray(window.__YART_EMBEDDED__)?window.__YART_EMBEDDED__:[];
+      for(const p of embedded){
+        if(p&&p.id&&typeof p.html==='string'&&!merged.has(p.id)&&!seeded.has(p.id))merged.set(p.id,p);
+      }
+      exportPrograms=[...merged.values()];
+    }
+    showProgress('EXPORT BASE','Preparing standalone HTML…',5,exportPrograms.length+' program(s) • internal program data excluded');
     await new Promise(r=>setTimeout(r,20));
     const hubDoc=document.documentElement.cloneNode(true);
     // Never carry transient progress/toast/modal state into the exported file.
@@ -438,9 +481,9 @@ async function exportBase(){
     const old=hubDoc.querySelector('#YART_EMBEDDED_DATA');if(old)old.remove();
     const marker=hubDoc.ownerDocument.createElement('script');
     marker.id='YART_EMBEDDED_DATA';
-    marker.textContent='window.__YART_HUB_ID__='+safeJSON(HUB_ID)+';window.__YART_EMBEDDED__='+safeJSON(programs)+';';
+    marker.textContent='window.__YART_HUB_ID__='+safeJSON(HUB_ID)+';window.__YART_EMBEDDED__='+safeJSON(exportPrograms)+';';
     hubDoc.querySelector('head').appendChild(marker);
-    showProgress('EXPORT BASE','Embedding programs…',55,programs.length+' program(s) added to standalone HTML');
+    showProgress('EXPORT BASE','Embedding programs…',55,exportPrograms.length+' program(s) added to standalone HTML');
     const html='<!DOCTYPE html>\n'+hubDoc.outerHTML;
     showProgress('EXPORT BASE','Finalizing HTML…',90,(new Blob([html]).size/1024/1024).toFixed(2)+' MB');
     const blob=new Blob([html],{type:'text/html;charset=utf-8'});
@@ -612,12 +655,9 @@ const drop=document.getElementById('drop');['dragenter','dragover'].forEach(x=>d
     await openDB();
     programs=await allDB();
     updateSyncStatus();
-    // If this is a portable Hub opened on another device/origin, seed its
-    // program library first. Do not wait for optional saved-data restoration.
-    if(programs.length===0 && embedded.length){
-      for(const p of embedded){if(p&&typeof p.html==='string')await putDB(p)}
-      programs=await allDB();
-    }
+    // Merge programs shipped in newer Hub versions into this browser library.
+    // Previously seen IDs stay deleted if the user removed them locally.
+    programs=await mergeEmbeddedPrograms(programs);
     render();
     // Restore embedded browser data in the background. A failure must not blank the Hub.
     if(window.__YART_HUB_ID__&&window.__YART_HUB_ID__!==localStorage.getItem('YART_HUB_ID')){localStorage.setItem('YART_HUB_ID',window.__YART_HUB_ID__);}
